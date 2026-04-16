@@ -1,0 +1,92 @@
+version: "3.9"
+
+services:
+
+  # ── PostgreSQL ────────────────────────────────────────────────────────────
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       retainrx
+      POSTGRES_USER:     retainrx
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/sql/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U retainrx"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── Backend (FastAPI) ─────────────────────────────────────────────────────
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL:      postgresql+asyncpg://retainrx:${DB_PASSWORD}@db:5432/retainrx
+      SECRET_KEY:        ${SECRET_KEY}
+      MODEL_PATH:        /app/models/xgboost_t14.pkl
+      PIPELINE_WATCH_DIR: /data/imports
+      ENVIRONMENT:       ${ENVIRONMENT:-development}
+    volumes:
+      - ./backend:/app
+      - ./models:/app/models:ro
+      - import_data:/data/imports
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    command: >
+      uvicorn app.main:app
+        --host 0.0.0.0
+        --port 8000
+        --reload
+
+# ── Frontend (React + Vite) ───────────────────────────────────────────────
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    environment:
+      VITE_API_URL: http://localhost:8000
+      # Force Vite to watch for file changes (especially helpful on Windows/Mac)
+      CHOKIDAR_USEPOLLING: "true" 
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    # 👇 THIS IS THE MISSING PIECE FOR LIVE RELOADING 👇
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules # This protects the container's node_modules from being overwritten by your local machine
+    command: npm run dev -- --host 0.0.0.0 --port 3000
+
+  # ── Pipeline Worker ───────────────────────────────────────────────────────
+  pipeline:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL:       postgresql+asyncpg://retainrx:${DB_PASSWORD}@db:5432/retainrx
+      MODEL_PATH:         /app/models/xgboost_t14.pkl
+      WATCH_DIR:          /data/imports
+      PROCESSED_DIR:      /data/processed
+      FAILED_DIR:         /data/failed
+    volumes:
+      - ./backend:/app
+      - ./models:/app/models:ro
+      - import_data:/data/imports
+      - processed_data:/data/processed
+      - failed_data:/data/failed
+    depends_on:
+      db:
+        condition: service_healthy
+    command: python -m app.pipeline.worker
+
+volumes:
+  postgres_data:
+  import_data:
+  processed_data:
+  failed_data:
